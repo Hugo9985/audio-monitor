@@ -1,12 +1,15 @@
 //! Audio Monitor — routage audio temps réel ultra-léger (carte d'acquisition -> casque/HP).
 //!
 //! Architecture :
-//! - Thread d'entrée cpal (WASAPI) : convertit n'importe quel format -> f32 stéréo entrelacé,
-//!   pousse dans un ring buffer SPSC lock-free. Aucune allocation, aucun verrou.
-//! - Thread de sortie cpal : lit le ring buffer via un rééchantillonneur cubique (Hermite)
-//!   à ratio variable. Le ratio est corrigé en continu (contrôleur proportionnel sur le
-//!   niveau de remplissage lissé) pour compenser la dérive d'horloge entre les deux cartes
-//!   ET convertir les fréquences (44.1/48/96 kHz...). Filtre anti-repliement si sous-échantillonnage.
+//! - Moteur audio : WASAPI natif `IAudioClient3` (mode partagé à période minimale, ~3 ms au
+//!   lieu de 10 ms) dans deux threads pilotés par événement, en priorité MMCSS « Pro Audio ».
+//!   Repli automatique sur cpal (WASAPI classique) si le pilote ou le format ne le permet pas.
+//! - Entrée : convertit n'importe quel format -> f32 stéréo entrelacé, pousse dans un ring
+//!   buffer SPSC lock-free. Aucune allocation, aucun verrou.
+//! - Sortie : lit le ring buffer via un rééchantillonneur sinc fenêtré (Kaiser) à ratio
+//!   variable : bande plate jusqu'à 20 kHz, SNR > 99 dB, anti-repliement intégré. Le ratio
+//!   est corrigé en continu (régulateur PI sur le remplissage) pour compenser la dérive
+//!   d'horloge entre les deux cartes ET convertir les fréquences (44,1/48/96 kHz…).
 //!   Volume lissé (anti-zipper), soft-clip tanh au-delà de 100 %, VU-mètre via atomiques.
 //! - Thread UI (eframe/egui) : ne communique avec l'audio que par des atomiques.
 //!   Rafraîchissement à ~25 FPS uniquement si le routage tourne ET que la fenêtre est visible.
@@ -166,6 +169,39 @@ impl HotkeyKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum ThemeChoice {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeChoice {
+    const ALL: [ThemeChoice; 3] = [Self::System, Self::Dark, Self::Light];
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "Système",
+            Self::Dark => "Sombre",
+            Self::Light => "Clair",
+        }
+    }
+    fn preference(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Dark => egui::ThemePreference::Dark,
+            Self::Light => egui::ThemePreference::Light,
+        }
+    }
+}
+
+fn window_level(on_top: bool) -> egui::WindowLevel {
+    if on_top {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -181,6 +217,8 @@ struct Settings {
     hotkey_ctrl: bool,
     hotkey_alt: bool,
     hotkey_shift: bool,
+    theme: ThemeChoice,
+    always_on_top: bool,
 }
 
 impl Default for Settings {
@@ -197,6 +235,8 @@ impl Default for Settings {
             hotkey_ctrl: false,
             hotkey_alt: false,
             hotkey_shift: false,
+            theme: ThemeChoice::System,
+            always_on_top: false,
         }
     }
 }
@@ -399,14 +439,6 @@ fn atomic_max_f32(a: &AtomicU32, v: f32) {
 // DSP (sans allocation)
 // ============================================================================
 
-#[inline(always)]
-fn hermite(xm1: f32, x0: f32, x1: f32, x2: f32, t: f32) -> f32 {
-    let c1 = 0.5 * (x1 - xm1);
-    let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
-    let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
-    ((c3 * t + c2) * t + c1) * t + x0
-}
-
 /// Limiteur doux : transparent sous 0.8, saturation tanh au-dessus, jamais > 1.0.
 #[inline(always)]
 fn soft_clip(x: f32) -> f32 {
@@ -420,63 +452,82 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
-/// Biquad passe-bas (forme directe transposée II).
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
+/// Rééchantillonneur sinc fenêtré (Kaiser, β = 9, ~90 dB de réjection) à phases tabulées.
+/// Réponse plate (±0,02 dB) jusqu'à 20 kHz à 44,1/48/96 kHz : contrairement à une interpolation
+/// polynomiale, il n'atténue pas les aigus ni ne crée de repliement. Il sert aussi de filtre
+/// anti-repliement quand on sous-échantillonne (96 → 48 kHz…). Table calculée une seule fois,
+/// hors du thread audio.
+const SINC_MIN_TAPS: usize = 32;
+const SINC_MAX_TAPS: usize = 512;
+const SINC_PHASES: usize = 256;
+
+fn bessel_i0(x: f64) -> f64 {
+    let y = x * x / 4.0;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..64 {
+        term *= y / (k * k) as f64;
+        sum += term;
+        if term < sum * 1e-15 {
+            break;
+        }
+    }
+    sum
 }
 
-impl Biquad {
-    fn lowpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * std::f64::consts::PI * fc / fs;
-        let (sin, cos) = w0.sin_cos();
-        let alpha = sin / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        let b1 = (1.0 - cos) / a0;
-        Self {
-            b0: (b1 * 0.5) as f32,
-            b1: b1 as f32,
-            b2: (b1 * 0.5) as f32,
-            a1: (-2.0 * cos / a0) as f32,
-            a2: ((1.0 - alpha) / a0) as f32,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    #[inline(always)]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        // Anti-dénormaux (évite les pics CPU sur les queues de signal).
-        if self.z1.abs() < 1e-20 {
-            self.z1 = 0.0;
-        }
-        if self.z2.abs() < 1e-20 {
-            self.z2 = 0.0;
-        }
-        y
-    }
+struct SincTable {
+    taps: usize,
+    /// (SINC_PHASES + 1) lignes de `taps` coefficients.
+    coefs: Vec<f32>,
 }
 
-/// Passe-bas Butterworth d'ordre 4 (2 biquads) par canal, utilisé si in_rate > out_rate.
-type AntiAlias = [[Biquad; 2]; 2]; // [étage][canal]
-
-fn make_anti_alias(in_rate: f64, out_rate: f64) -> Option<AntiAlias> {
-    if in_rate <= out_rate * 1.01 {
-        return None;
+impl SincTable {
+    fn new(in_rate: f64, out_rate: f64) -> Self {
+        // Bande passante plate jusqu'à 20 kHz (ou 90 % du Nyquist le plus bas s'il est inférieur),
+        // atténuation complète avant le Nyquist le plus bas. Longueur du filtre adaptée à chaque
+        // paire de fréquences : le minimum de calcul et de latence pour cette qualité.
+        let nyq = 0.5 * in_rate.min(out_rate);
+        let pass_edge = 20_000.0f64.min(0.9 * nyq);
+        let transition = nyq - pass_edge;
+        // Kaiser β = 9 : largeur de transition ≈ 5,71 · fs / N (marge de 20 %).
+        let taps = ((7.0 * in_rate / transition).ceil() as usize).div_ceil(4) * 4;
+        let taps = taps.clamp(SINC_MIN_TAPS, SINC_MAX_TAPS);
+        let real_transition = 5.71 * in_rate / taps as f64;
+        // Transition placée juste sous le Nyquist : la marge profite à la bande passante.
+        let fc = ((nyq - 0.5 * real_transition).max(pass_edge + 0.5 * real_transition) / (0.5 * in_rate)).min(1.0);
+        let half = taps as f64 / 2.0;
+        let beta = 9.0;
+        let i0_beta = bessel_i0(beta);
+        let mut coefs = vec![0.0f32; (SINC_PHASES + 1) * taps];
+        let mut row = vec![0.0f64; taps];
+        for p in 0..=SINC_PHASES {
+            let frac = p as f64 / SINC_PHASES as f64;
+            let mut sum = 0.0;
+            for (k, c) in row.iter_mut().enumerate() {
+                // Écart (en échantillons d'entrée) entre l'échantillon k et l'instant de sortie.
+                let x = k as f64 - (half - 1.0) - frac;
+                let sinc = if x.abs() < 1e-12 {
+                    fc
+                } else {
+                    (std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
+                };
+                let r = x / half;
+                let w = if r.abs() >= 1.0 { 0.0 } else { bessel_i0(beta * (1.0 - r * r).sqrt()) / i0_beta };
+                *c = sinc * w;
+                sum += *c;
+            }
+            // Gain unitaire exact à toutes les phases (pas de modulation d'amplitude).
+            for (k, c) in row.iter().enumerate() {
+                coefs[p * taps + k] = (c / sum) as f32;
+            }
+        }
+        Self { taps, coefs }
     }
-    let fc = 0.45 * out_rate;
-    let s1 = Biquad::lowpass(in_rate, fc, 0.541_196_1);
-    let s2 = Biquad::lowpass(in_rate, fc, 1.306_563);
-    Some([[s1, s1], [s2, s2]])
+
+    /// Retard de groupe introduit (en frames d'entrée).
+    fn delay_frames(&self) -> usize {
+        self.taps / 2 - 1
+    }
 }
 
 // ============================================================================
@@ -495,8 +546,10 @@ struct OutputProcessor {
     preset_target: f64,
     margin: f64,
     frac: f64,
-    hist: [[f32; 2]; 4],
-    anti_alias: Option<AntiAlias>,
+    sinc: SincTable,
+    /// Historique stéréo en miroir (2 × taps) : la fenêtre courante est toujours contiguë.
+    hist: Vec<[f32; 2]>,
+    hpos: usize,
     playing: bool,
     fill_avg: f64,
     /// Intégrale de l'erreur (s) : converge vers la dérive réelle, pas d'erreur statique.
@@ -518,6 +571,7 @@ impl OutputProcessor {
         target_ms: f64,
     ) -> Self {
         let gain = if controls.muted.load(Ordering::Relaxed) { 0.0 } else { controls.volume() };
+        let sinc = SincTable::new(in_rate, out_rate);
         Self {
             cons,
             tel,
@@ -529,8 +583,9 @@ impl OutputProcessor {
             preset_target: target_ms * in_rate / 1000.0,
             margin: 0.002 * in_rate,
             frac: 0.0,
-            hist: [[0.0; 2]; 4],
-            anti_alias: make_anti_alias(in_rate, out_rate),
+            hist: vec![[0.0; 2]; 2 * sinc.taps],
+            sinc,
+            hpos: 0,
             playing: false,
             fill_avg: 0.0,
             integ: 0.0,
@@ -551,14 +606,34 @@ impl OutputProcessor {
         if self.cons.pop_slice(&mut fr) < 2 {
             return false;
         }
-        if let Some(aa) = self.anti_alias.as_mut() {
-            for (c, s) in fr.iter_mut().enumerate() {
-                let y = aa[0][c].process(*s);
-                *s = aa[1][c].process(y);
-            }
+        let t = self.sinc.taps;
+        self.hist[self.hpos] = fr;
+        self.hist[self.hpos + t] = fr;
+        self.hpos += 1;
+        if self.hpos == t {
+            self.hpos = 0;
         }
-        self.hist = [self.hist[1], self.hist[2], self.hist[3], fr];
         true
+    }
+
+    /// Interpolation sinc à la position fractionnaire courante (2 phases voisines interpolées).
+    #[inline(always)]
+    fn interpolate(&self) -> (f32, f32) {
+        let t = self.sinc.taps;
+        let pf = self.frac * SINC_PHASES as f64;
+        let p = (pf as usize).min(SINC_PHASES - 1);
+        let a = (pf - p as f64) as f32;
+        let c0 = &self.sinc.coefs[p * t..(p + 1) * t];
+        let c1 = &self.sinc.coefs[(p + 1) * t..(p + 2) * t];
+        let h = &self.hist[self.hpos..self.hpos + t];
+        let (mut l0, mut r0, mut l1, mut r1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for ((x, &k0), &k1) in h.iter().zip(c0).zip(c1) {
+            l0 += x[0] * k0;
+            r0 += x[1] * k0;
+            l1 += x[0] * k1;
+            r1 += x[1] * k1;
+        }
+        (l0 + a * (l1 - l0), r0 + a * (r1 - r0))
     }
 
     #[inline(always)]
@@ -609,7 +684,8 @@ impl OutputProcessor {
                 self.fade = 0.0;
                 self.frac = 0.0;
                 self.fill_avg = fill;
-                self.hist = [[0.0; 2]; 4];
+                self.hist.fill([0.0; 2]);
+                self.hpos = 0;
             } else {
                 data.fill(T::EQUILIBRIUM);
                 tel.fill_frames.store(fill as u32, Ordering::Relaxed);
@@ -654,10 +730,7 @@ impl OutputProcessor {
         let mut clipped = false;
         let mut i = 0;
         while i < frames {
-            let t = self.frac as f32;
-            let h = &self.hist;
-            let mut l = hermite(h[0][0], h[1][0], h[2][0], h[3][0], t);
-            let mut r = hermite(h[0][1], h[1][1], h[2][1], h[3][1], t);
+            let (mut l, mut r) = self.interpolate();
 
             self.gain += (target_gain - self.gain) * self.gain_coef;
             if self.fade < 1.0 {
@@ -762,6 +835,21 @@ impl InputProcessor {
             self.tel.overruns.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    /// Paquet marqué « silence » par le pilote : on pousse des zéros (sans allocation).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn process_silence(&mut self, frames: usize) {
+        static ZEROS: [f32; 2048] = [0.0; 2048];
+        let ch = self.in_ch.clamp(1, ZEROS.len());
+        let per = ZEROS.len() / ch;
+        let mut left = frames;
+        while left > 0 {
+            let n = left.min(per);
+            self.process::<f32>(&ZEROS[..n * ch]);
+            left -= n;
+        }
+        self.tel.in_period.store(frames as u32, Ordering::Relaxed);
+    }
 }
 
 // ============================================================================
@@ -777,15 +865,49 @@ struct EngineInfo {
     out_ch: u16,
     in_fmt: SampleFormat,
     out_fmt: SampleFormat,
-    fixed_buffer: Option<u32>,
+    backend: String,
+    resampler_delay_ms: f64,
+}
+
+// Une seule instance, jamais déplacée dans le chemin temps réel : la taille n'importe pas.
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    // Ordre de drop : la sortie s'arrête avant l'entrée.
+    Cpal { _output: cpal::Stream, _input: cpal::Stream },
+    #[cfg(windows)]
+    Wasapi { _session: wasapi_ll::Session },
 }
 
 struct Engine {
-    // Ordre de drop : la sortie s'arrête avant l'entrée.
-    _output: cpal::Stream,
-    _input: cpal::Stream,
+    _backend: Backend,
     tel: Arc<Telemetry>,
     info: EngineInfo,
+}
+
+/// Crée télémétrie + ring buffer + processeurs pour un couple de formats.
+fn make_processors(
+    in_rate: u32,
+    out_rate: u32,
+    in_ch: u16,
+    out_ch: u16,
+    preset: LatencyPreset,
+    controls: &Arc<Controls>,
+) -> (Arc<Telemetry>, InputProcessor, OutputProcessor, f64) {
+    let tel = Arc::new(Telemetry::default());
+    let cap = ((in_rate as f64 * RING_SECONDS) as usize).max(4096) * 2;
+    let (prod, cons) = HeapRb::<f32>::new(cap).split();
+    let inp = InputProcessor { prod, tel: tel.clone(), in_ch: in_ch.max(1) as usize };
+    let out = OutputProcessor::new(
+        cons,
+        tel.clone(),
+        controls.clone(),
+        out_ch.max(1) as usize,
+        in_rate as f64,
+        out_rate as f64,
+        preset.target_ms(),
+    );
+    let delay_ms = out.sinc.delay_frames() as f64 / in_rate as f64 * 1000.0;
+    (tel, inp, out, delay_ms)
 }
 
 fn device_name(d: &cpal::Device) -> Option<String> {
@@ -932,6 +1054,74 @@ impl Engine {
         let host = cpal::default_host();
         let in_dev = find_device(&host, input, true)?;
         let out_dev = find_device(&host, output, false)?;
+
+        // 1) Moteur natif WASAPI basse latence ; 2) repli automatique sur cpal.
+        #[cfg(windows)]
+        let fallback_reason = match Self::start_wasapi(&in_dev, &out_dev, preset, controls, ctx) {
+            Ok(engine) => return Ok(engine),
+            Err(e) => Some(e),
+        };
+        #[cfg(not(windows))]
+        let fallback_reason: Option<String> = None;
+
+        let mut engine = Self::start_cpal(&in_dev, &out_dev, preset, controls, ctx)?;
+        if let Some(reason) = fallback_reason {
+            engine.info.backend = format!("WASAPI via cpal (mode compatibilité : {reason})");
+        }
+        Ok(engine)
+    }
+
+    #[cfg(windows)]
+    fn start_wasapi(
+        in_dev: &cpal::Device,
+        out_dev: &cpal::Device,
+        preset: LatencyPreset,
+        controls: &Arc<Controls>,
+        ctx: &egui::Context,
+    ) -> Result<Engine, String> {
+        use wasapi_ll::{ErrSink, Job};
+        let endpoint = |d: &cpal::Device| d.id().map(|i| i.id().to_string()).map_err(|e| e.to_string());
+        let in_id = endpoint(in_dev)?;
+        let out_id = endpoint(out_dev)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let want = preset.hw_buffer_frames();
+        let cap = wasapi_ll::open(in_id, true, want, stop.clone()).map_err(|e| format!("entrée : {e}"))?;
+        let ren = wasapi_ll::open(out_id, false, want, stop.clone()).map_err(|e| format!("sortie : {e}"))?;
+        let (cf, rf) = (cap.fmt, ren.fmt);
+        let (tel, in_proc, out_proc, delay_ms) = make_processors(cf.rate, rf.rate, cf.channels, rf.channels, preset, controls);
+        let mut threads = Vec::with_capacity(2);
+        threads.extend(cap.start(Job::Capture(in_proc), ErrSink { tel: tel.clone(), ctx: ctx.clone(), input: true }));
+        threads.extend(ren.start(Job::Render(out_proc), ErrSink { tel: tel.clone(), ctx: ctx.clone(), input: false }));
+        let backend = if cf.low_latency || rf.low_latency {
+            format!("WASAPI basse latence (IAudioClient3), périodes {} / {} frames", cf.period, rf.period)
+        } else {
+            format!("WASAPI natif, périodes {} / {} frames (minimum du pilote)", cf.period, rf.period)
+        };
+        Ok(Engine {
+            _backend: Backend::Wasapi { _session: wasapi_ll::Session::new(stop, threads) },
+            tel,
+            info: EngineInfo {
+                in_name: device_name(in_dev).unwrap_or_else(|| "?".into()),
+                out_name: device_name(out_dev).unwrap_or_else(|| "?".into()),
+                in_rate: cf.rate,
+                out_rate: rf.rate,
+                in_ch: cf.channels,
+                out_ch: rf.channels,
+                in_fmt: SampleFormat::F32,
+                out_fmt: SampleFormat::F32,
+                backend,
+                resampler_delay_ms: delay_ms,
+            },
+        })
+    }
+
+    fn start_cpal(
+        in_dev: &cpal::Device,
+        out_dev: &cpal::Device,
+        preset: LatencyPreset,
+        controls: &Arc<Controls>,
+        ctx: &egui::Context,
+    ) -> Result<Engine, String> {
         let in_sup = in_dev
             .default_input_config()
             .map_err(|e| format!("Configuration d'entrée indisponible : {e}"))?;
@@ -960,26 +1150,12 @@ impl Engine {
 
         let mut last_err = String::from("échec inconnu");
         for (in_bs, out_bs, fixed) in attempts {
-            let tel = Arc::new(Telemetry::default());
-            let cap = ((in_rate as f64 * RING_SECONDS) as usize).max(4096) * 2;
-            let (prod, cons) = HeapRb::<f32>::new(cap).split();
-
+            let (tel, in_proc, out_proc, delay_ms) = make_processors(in_rate, out_rate, in_ch, out_ch, preset, controls);
             let in_cfg = StreamConfig { channels: in_ch, sample_rate: in_rate, buffer_size: in_bs };
             let out_cfg = StreamConfig { channels: out_ch, sample_rate: out_rate, buffer_size: out_bs };
 
-            let in_proc = InputProcessor { prod, tel: tel.clone(), in_ch: in_ch as usize };
-            let out_proc = OutputProcessor::new(
-                cons,
-                tel.clone(),
-                controls.clone(),
-                out_ch as usize,
-                in_rate as f64,
-                out_rate as f64,
-                preset.target_ms(),
-            );
-
             let input_stream = match build_input_stream(
-                &in_dev,
+                in_dev,
                 in_cfg,
                 in_fmt,
                 in_proc,
@@ -992,7 +1168,7 @@ impl Engine {
                 }
             };
             let output_stream = match build_output_stream(
-                &out_dev,
+                out_dev,
                 out_cfg,
                 out_fmt,
                 out_proc,
@@ -1013,19 +1189,22 @@ impl Engine {
                 continue;
             }
             return Ok(Engine {
-                _output: output_stream,
-                _input: input_stream,
+                _backend: Backend::Cpal { _output: output_stream, _input: input_stream },
                 tel,
                 info: EngineInfo {
-                    in_name: device_name(&in_dev).unwrap_or_else(|| "?".into()),
-                    out_name: device_name(&out_dev).unwrap_or_else(|| "?".into()),
+                    in_name: device_name(in_dev).unwrap_or_else(|| "?".into()),
+                    out_name: device_name(out_dev).unwrap_or_else(|| "?".into()),
                     in_rate,
                     out_rate,
                     in_ch,
                     out_ch,
                     in_fmt,
                     out_fmt,
-                    fixed_buffer: fixed,
+                    backend: match fixed {
+                        Some(n) => format!("WASAPI partagé via cpal, buffer demandé {n} frames"),
+                        None => "WASAPI partagé via cpal, buffer du pilote".to_string(),
+                    },
+                    resampler_delay_ms: delay_ms,
                 },
             });
         }
@@ -1033,7 +1212,8 @@ impl Engine {
     }
 
     /// Latence bout-en-bout estimée (ms) : tampon virtuel (inclut l'audio en cours de
-    /// capture) + demi-période d'entrée + période de sortie. Hors latence interne du pilote.
+    /// capture) + demi-période d'entrée + période de sortie + retard du filtre sinc.
+    /// Hors latence interne du pilote.
     fn latency_ms(&self) -> f64 {
         let t = &self.tel;
         let ir = self.info.in_rate as f64;
@@ -1041,7 +1221,433 @@ impl Engine {
         let inp = 0.5 * t.in_period.load(Ordering::Relaxed) as f64 / ir;
         let ring = t.fill_frames.load(Ordering::Relaxed) as f64 / ir;
         let out = t.out_period.load(Ordering::Relaxed) as f64 / or;
-        (inp + ring + out) * 1000.0
+        (inp + ring + out) * 1000.0 + self.info.resampler_delay_ms
+    }
+}
+
+// ============================================================================
+// Moteur WASAPI natif basse latence (Windows) : IAudioClient3 + MMCSS "Pro Audio"
+// ============================================================================
+//
+// IAudioClient3::InitializeSharedAudioStream permet, en mode PARTAGÉ (les autres applis
+// continuent de jouer), des périodes bien plus courtes que les 10 ms standard : souvent
+// 128-144 frames (~3 ms) avec les pilotes HD Audio / USB Audio 2.0 de Windows 10/11.
+// Chaque sens tourne dans son propre thread piloté par événement, en priorité MMCSS.
+// En cas d'échec (pilote, format non flottant…), Engine::start se replie sur cpal.
+
+#[cfg(windows)]
+mod wasapi_ll {
+    use super::*;
+    use std::sync::mpsc::{self, Sender};
+    use std::thread::JoinHandle;
+    use windows::core::{w, Interface, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Media::Audio::{
+        IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    };
+    use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
+    use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Threading::{
+        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread,
+        SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+
+    /// Délai sans événement du pilote au-delà duquel le flux est considéré comme mort.
+    const STALL_MS: u32 = 2000;
+    const WAIT_MS: u32 = 100;
+
+    #[derive(Clone, Copy)]
+    pub struct DevFormat {
+        pub rate: u32,
+        pub channels: u16,
+        pub period: u32,
+        pub low_latency: bool,
+    }
+
+    pub enum Job {
+        Capture(InputProcessor),
+        Render(OutputProcessor),
+    }
+
+    /// Remonte une erreur fatale à l'UI (atomique + réveil), première erreur gagnante.
+    pub struct ErrSink {
+        pub tel: Arc<Telemetry>,
+        pub ctx: egui::Context,
+        pub input: bool,
+    }
+
+    impl ErrSink {
+        fn report(&self, base: u8) {
+            let code = if self.input { base } else { base + 10 };
+            let _ = self.tel.error.compare_exchange(ERR_NONE, code, Ordering::Relaxed, Ordering::Relaxed);
+            self.ctx.request_repaint();
+        }
+        fn report_hr(&self, e: &windows::core::Error) {
+            self.report(if e.code() == AUDCLNT_E_DEVICE_INVALIDATED { ERR_IN_LOST } else { ERR_IN_OTHER });
+        }
+    }
+
+    /// Flux ouvert (client initialisé) dont le thread attend son processeur.
+    pub struct Opened {
+        pub fmt: DevFormat,
+        tx: Option<Sender<(Job, ErrSink)>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl Opened {
+        pub fn start(mut self, job: Job, sink: ErrSink) -> Option<JoinHandle<()>> {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send((job, sink));
+            }
+            self.join.take()
+        }
+    }
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.tx = None; // le thread voit le canal fermé et se termine
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    /// Session active : l'arrêt est demandé puis les threads sont attendus (≤ 100 ms).
+    pub struct Session {
+        stop: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<()>>,
+    }
+
+    impl Session {
+        pub fn new(stop: Arc<AtomicBool>, threads: Vec<JoinHandle<()>>) -> Self {
+            Self { stop, threads }
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+    }
+
+    pub fn open(endpoint_id: String, capture: bool, want48: Option<u32>, stop: Arc<AtomicBool>) -> Result<Opened, String> {
+        let (fmt_tx, fmt_rx) = mpsc::channel::<Result<DevFormat, String>>();
+        let (job_tx, job_rx) = mpsc::channel::<(Job, ErrSink)>();
+        let join = std::thread::Builder::new()
+            .name(if capture { "wasapi-capture" } else { "wasapi-rendu" }.into())
+            .spawn(move || {
+                let _com = ComGuard::init();
+                // SAFETY : appels COM/WASAPI sur ce thread, COM initialisé juste au-dessus.
+                let dev = match unsafe { Device::open(&endpoint_id, want48) } {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = fmt_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if fmt_tx.send(Ok(dev.fmt)).is_err() {
+                    return;
+                }
+                let Ok((job, sink)) = job_rx.recv() else { return };
+                let _mmcss = Mmcss::enter();
+                // SAFETY : idem, objets COM créés et utilisés sur ce thread uniquement.
+                unsafe {
+                    match job {
+                        Job::Capture(p) => dev.run_capture(p, &sink, &stop),
+                        Job::Render(p) => dev.run_render(p, &sink, &stop),
+                    }
+                }
+            })
+            .map_err(|e| format!("thread audio : {e}"))?;
+        match fmt_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(fmt)) => Ok(Opened { fmt, tx: Some(job_tx), join: Some(join) }),
+            Ok(Err(e)) => {
+                drop(job_tx);
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => Err("délai d'initialisation dépassé".into()),
+        }
+    }
+
+    struct ComGuard(bool);
+
+    impl ComGuard {
+        fn init() -> Self {
+            // SAFETY : initialisation COM du thread courant, annulée dans Drop si réussie.
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY : appariée à un CoInitializeEx réussi sur ce même thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// Priorité temps réel via le service MMCSS ("Pro Audio"), sinon TIME_CRITICAL.
+    struct Mmcss(Option<HANDLE>);
+
+    impl Mmcss {
+        fn enter() -> Self {
+            let mut task = 0u32;
+            // SAFETY : API Windows sans pointeur conservé ; le handle est rendu dans Drop.
+            match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) } {
+                Ok(h) => Self(Some(h)),
+                Err(_) => {
+                    // SAFETY : pseudo-handle du thread courant.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                    }
+                    Self(None)
+                }
+            }
+        }
+    }
+
+    impl Drop for Mmcss {
+        fn drop(&mut self) {
+            if let Some(h) = self.0 {
+                // SAFETY : handle obtenu par AvSetMmThreadCharacteristicsW sur ce thread.
+                unsafe {
+                    let _ = AvRevertMmThreadCharacteristics(h);
+                }
+            }
+        }
+    }
+
+    /// Libère un format alloué par WASAPI.
+    struct CoMem(*mut WAVEFORMATEX);
+
+    impl Drop for CoMem {
+        fn drop(&mut self) {
+            // SAFETY : pointeur renvoyé par GetMixFormat, libéré une seule fois.
+            unsafe { CoTaskMemFree(Some(self.0 as *const _)) };
+        }
+    }
+
+    struct Device {
+        client: IAudioClient,
+        event: HANDLE,
+        buffer: u32,
+        fmt: DevFormat,
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            // SAFETY : client et événement appartiennent à ce Device.
+            unsafe {
+                let _ = self.client.Stop();
+                if !self.event.is_invalid() {
+                    let _ = CloseHandle(self.event);
+                }
+            }
+        }
+    }
+
+    fn ctx_err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+        move |e| format!("{what} ({e})")
+    }
+
+    impl Device {
+        unsafe fn open(id: &str, want48: Option<u32>) -> Result<Device, String> {
+            unsafe {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(ctx_err("énumérateur audio"))?;
+                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                let device = enumerator.GetDevice(PCWSTR(wide.as_ptr())).map_err(ctx_err("périphérique introuvable"))?;
+                let client3: IAudioClient3 =
+                    device.Activate(CLSCTX_ALL, None).map_err(ctx_err("IAudioClient3 indisponible"))?;
+                let pfmt = client3.GetMixFormat().map_err(ctx_err("format de mixage"))?;
+                let _free = CoMem(pfmt);
+
+                // WAVEFORMATEX est « packed » : copie par valeur, jamais de référence.
+                let f = std::ptr::read_unaligned(pfmt);
+                let tag = f.wFormatTag as u32;
+                let bits = f.wBitsPerSample;
+                let cb = f.cbSize;
+                let is_float = bits == 32
+                    && (tag == WAVE_FORMAT_IEEE_FLOAT
+                        || (tag == WAVE_FORMAT_EXTENSIBLE && cb >= 22 && {
+                            let ext = std::ptr::read_unaligned(pfmt as *const WAVEFORMATEXTENSIBLE);
+                            let sub = ext.SubFormat;
+                            sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                        }));
+                if !is_float {
+                    return Err("format de mixage non flottant".into());
+                }
+                let rate = f.nSamplesPerSec;
+                let channels = f.nChannels.max(1);
+                let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+
+                // 1) IAudioClient3 : période la plus courte compatible avec le preset.
+                let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+                let mut chosen: Option<(IAudioClient, u32, bool)> = None;
+                if client3.GetSharedModeEnginePeriod(pfmt, &mut def, &mut fund, &mut min, &mut max).is_ok()
+                    && fund > 0
+                    && min > 0
+                    && max >= min
+                {
+                    let want = want48.map(|w| ((w as u64 * rate as u64) / 48_000) as u32).unwrap_or(def);
+                    let p = (want.clamp(min, max).div_ceil(fund) * fund).min(max);
+                    if client3.InitializeSharedAudioStream(flags, p, pfmt, None).is_ok() {
+                        if let Ok(c) = client3.cast::<IAudioClient>() {
+                            chosen = Some((c, p, p < def));
+                        }
+                    }
+                }
+                // 2) Repli : IAudioClient classique (période par défaut du moteur, ~10 ms).
+                let (client, period, low_latency) = match chosen {
+                    Some(c) => c,
+                    None => {
+                        let c: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(ctx_err("IAudioClient"))?;
+                        c.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, pfmt, None)
+                            .map_err(ctx_err("initialisation WASAPI"))?;
+                        let mut hns = 0i64;
+                        let _ = c.GetDevicePeriod(Some(&mut hns), None);
+                        let p = ((hns.max(0) as u64 * rate as u64) / 10_000_000) as u32;
+                        (c, p, false)
+                    }
+                };
+                let mut dev = Device {
+                    client,
+                    event: HANDLE::default(),
+                    buffer: 0,
+                    fmt: DevFormat { rate, channels, period, low_latency },
+                };
+                dev.event = CreateEventW(None, false, false, PCWSTR::null()).map_err(ctx_err("événement"))?;
+                dev.client.SetEventHandle(dev.event).map_err(ctx_err("SetEventHandle"))?;
+                dev.buffer = dev.client.GetBufferSize().map_err(ctx_err("taille du buffer"))?;
+                Ok(dev)
+            }
+        }
+
+        /// Attend l'événement du pilote. `Ok(true)` = données prêtes, `Ok(false)` = rien (arrêt).
+        unsafe fn wait(&self, idle_ms: &mut u32, sink: &ErrSink) -> Option<bool> {
+            let r = unsafe { WaitForSingleObject(self.event, WAIT_MS) };
+            if r == WAIT_OBJECT_0 {
+                *idle_ms = 0;
+                Some(true)
+            } else if r == WAIT_TIMEOUT {
+                *idle_ms += WAIT_MS;
+                if *idle_ms >= STALL_MS {
+                    sink.report(ERR_IN_OTHER);
+                    None
+                } else {
+                    Some(false)
+                }
+            } else {
+                sink.report(ERR_IN_OTHER);
+                None
+            }
+        }
+
+        unsafe fn run_render(&self, mut p: OutputProcessor, sink: &ErrSink, stop: &AtomicBool) {
+            unsafe {
+                let render: IAudioRenderClient = match self.client.GetService() {
+                    Ok(r) => r,
+                    Err(e) => return sink.report_hr(&e),
+                };
+                let ch = self.fmt.channels as usize;
+                // Pré-remplissage silencieux : pas de craquement au démarrage.
+                if render.GetBuffer(self.buffer).is_ok() {
+                    let _ = render.ReleaseBuffer(self.buffer, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                }
+                if let Err(e) = self.client.Start() {
+                    return sink.report_hr(&e);
+                }
+                let mut idle = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    match self.wait(&mut idle, sink) {
+                        None => return,
+                        Some(false) => continue,
+                        Some(true) => {}
+                    }
+                    let pad = match self.client.GetCurrentPadding() {
+                        Ok(v) => v,
+                        Err(e) => return sink.report_hr(&e),
+                    };
+                    let avail = self.buffer.saturating_sub(pad);
+                    if avail == 0 {
+                        continue;
+                    }
+                    let ptr = match render.GetBuffer(avail) {
+                        Ok(ptr) => ptr,
+                        Err(e) => return sink.report_hr(&e),
+                    };
+                    // SAFETY : WASAPI fournit `avail` frames f32 entrelacées, alignées.
+                    let data = std::slice::from_raw_parts_mut(ptr as *mut f32, avail as usize * ch);
+                    p.process::<f32>(data);
+                    if let Err(e) = render.ReleaseBuffer(avail, 0) {
+                        return sink.report_hr(&e);
+                    }
+                }
+            }
+        }
+
+        unsafe fn run_capture(&self, mut p: InputProcessor, sink: &ErrSink, stop: &AtomicBool) {
+            unsafe {
+                let capture: IAudioCaptureClient = match self.client.GetService() {
+                    Ok(c) => c,
+                    Err(e) => return sink.report_hr(&e),
+                };
+                let ch = self.fmt.channels as usize;
+                if let Err(e) = self.client.Start() {
+                    return sink.report_hr(&e);
+                }
+                let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+                let discont = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+                let mut first = true;
+                let mut idle = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    match self.wait(&mut idle, sink) {
+                        None => return,
+                        Some(false) => continue,
+                        Some(true) => {}
+                    }
+                    loop {
+                        match capture.GetNextPacketSize() {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) => return sink.report_hr(&e),
+                        }
+                        let mut ptr: *mut u8 = std::ptr::null_mut();
+                        let mut frames = 0u32;
+                        let mut flags = 0u32;
+                        if let Err(e) = capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) {
+                            return sink.report_hr(&e);
+                        }
+                        if frames > 0 {
+                            if flags & silent != 0 || ptr.is_null() {
+                                p.process_silence(frames as usize);
+                            } else {
+                                // SAFETY : `frames` frames f32 entrelacées valides jusqu'à ReleaseBuffer.
+                                let data = std::slice::from_raw_parts(ptr as *const f32, frames as usize * ch);
+                                p.process::<f32>(data);
+                            }
+                            if !first && flags & discont != 0 {
+                                p.tel.overruns.fetch_add(1, Ordering::Relaxed);
+                            }
+                            first = false;
+                        }
+                        if let Err(e) = capture.ReleaseBuffer(frames) {
+                            return sink.report_hr(&e);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1189,8 +1795,8 @@ struct AudioMonitorApp {
 }
 
 impl AudioMonitorApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (settings, config_path) = load_settings();
+    fn new(cc: &eframe::CreationContext<'_>, settings: Settings, config_path: Option<PathBuf>) -> Self {
+        cc.egui_ctx.set_theme(settings.theme.preference());
         let controls = Arc::new(Controls::new(settings.volume_pct / 100.0, settings.muted));
 
         // Le handler est appelé directement depuis la boucle de messages Windows :
@@ -1487,11 +2093,16 @@ impl AudioMonitorApp {
                     ui.end_row();
                     ui.label("Périodes E / S");
                     ui.label(format!(
-                        "{} / {} frames{}",
+                        "{} / {} frames",
                         t.in_period.load(Ordering::Relaxed),
                         t.out_period.load(Ordering::Relaxed),
-                        if i.fixed_buffer.is_some() { "" } else { " (pilote)" }
                     ));
+                    ui.end_row();
+                    ui.label("Moteur");
+                    ui.add(egui::Label::new(egui::RichText::new(&i.backend).small()).wrap());
+                    ui.end_row();
+                    ui.label("Rééchantillonnage");
+                    ui.label(format!("sinc HQ, plat jusqu'à 20 kHz (+{:.2} ms)", i.resampler_delay_ms));
                     ui.end_row();
                     ui.label("Correction dérive");
                     ui.label(format!("{:+} ppm", t.drift_ppm.load(Ordering::Relaxed)));
@@ -1510,6 +2121,19 @@ impl AudioMonitorApp {
                     ui.end_row();
                 });
                 ui.label(egui::RichText::new(format!("{}  →  {}", i.in_name, i.out_name)).small().weak());
+                let tip = egui::Color32::from_rgb(120, 190, 255);
+                if i.in_rate != i.out_rate {
+                    ui.label(
+                        egui::RichText::new(
+                            "Astuce : règle les deux périphériques à la même fréquence dans les paramètres son de Windows (un peu moins de latence).",
+                        )
+                        .small()
+                        .color(tip),
+                    );
+                }
+                if t.underruns.load(Ordering::Relaxed) + t.overruns.load(Ordering::Relaxed) + t.resyncs.load(Ordering::Relaxed) > 0 {
+                    ui.label(egui::RichText::new("Ça craque ? Passe au preset de latence supérieur.").small().color(tip));
+                }
                 if self.last_in_change.elapsed() > Duration::from_secs(2) {
                     ui.label(egui::RichText::new("Attention : aucun flux reçu de l'entrée depuis 2 s.").color(egui::Color32::from_rgb(255, 170, 60)));
                 }
@@ -1567,8 +2191,20 @@ impl AudioMonitorApp {
             } else if self.settings.hotkey_enabled {
                 ui.label(egui::RichText::new(format!("{} bascule Mute, même en jeu.", self.settings.hotkey_label())).small().weak());
             }
+            ui.horizontal(|ui| {
+                ui.label("Thème :");
+                for t in ThemeChoice::ALL {
+                    if ui.selectable_value(&mut self.settings.theme, t, t.label()).changed() {
+                        ui.ctx().set_theme(t.preference());
+                    }
+                }
+            });
+            if ui.checkbox(&mut self.settings.always_on_top, "Toujours au premier plan").changed() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(self.settings.always_on_top)));
+            }
             if let Some(p) = &self.config_path {
-                ui.label(egui::RichText::new(format!("Config : {}", p.display())).small().weak());
+                ui.label(egui::RichText::new(format!("Réglages mémorisés automatiquement : {}", p.display())).small().weak());
             }
         });
 
@@ -1648,16 +2284,65 @@ impl Drop for AudioMonitorApp {
     }
 }
 
+/// Instance unique : une seconde instance ramène simplement la fenêtre existante au premier plan.
+#[cfg(windows)]
+mod single_instance {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+
+    pub struct Guard(HANDLE);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY : handle de mutex possédé par ce Guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// `None` si une autre instance tourne déjà (elle est alors ramenée au premier plan).
+    pub fn acquire(title: &str) -> Option<Guard> {
+        // SAFETY : appels Win32 simples, chaînes UTF-16 terminées par zéro.
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\AudioMonitor.SingleInstance")).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return None;
+            }
+            Some(Guard(h))
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    let Some(_instance) = single_instance::acquire(APP_NAME) else {
+        return;
+    };
+
+    let (settings, config_path) = load_settings();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
-            .with_inner_size([460.0, 720.0])
-            .with_min_inner_size([400.0, 480.0]),
+            .with_inner_size([460.0, 780.0])
+            .with_min_inner_size([400.0, 480.0])
+            .with_window_level(window_level(settings.always_on_top)),
         ..Default::default()
     };
     // Pas de console : en cas d'échec fatal de la fenêtre, on quitte silencieusement.
-    let _ = eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(AudioMonitorApp::new(cc)))));
+    let _ = eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| Ok(Box::new(AudioMonitorApp::new(cc, settings, config_path)))),
+    );
 }
 
 // ============================================================================
@@ -1755,6 +2440,159 @@ mod tests {
         simulate(44_100.0, 48_000.0, 1e-4, 441, 480, 10.0);
         simulate(96_000.0, 48_000.0, -1e-4, 960, 480, 20.0);
         simulate(48_000.0, 44_100.0, 5e-5, 128, 441, 4.0);
+    }
+
+    /// Ajuste a·sin + b·cos (moindres carrés) et renvoie (amplitude, SNR en dB).
+    fn fit_snr(y: &[f32], w: f64) -> (f64, f64) {
+        let (mut ss, mut sc, mut cc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (n, &v) in y.iter().enumerate() {
+            let (s, c) = (w * n as f64).sin_cos();
+            ss += s * s;
+            sc += s * c;
+            cc += c * c;
+            ys += v as f64 * s;
+            yc += v as f64 * c;
+        }
+        let det = ss * cc - sc * sc;
+        let a = (ys * cc - yc * sc) / det;
+        let b = (yc * ss - ys * sc) / det;
+        let mut err = 0.0;
+        let mut sig = 0.0;
+        for (n, &v) in y.iter().enumerate() {
+            let (s, c) = (w * n as f64).sin_cos();
+            let fit = a * s + b * c;
+            sig += fit * fit;
+            err += (v as f64 - fit).powi(2);
+        }
+        ((a * a + b * b).sqrt(), 10.0 * (sig / err.max(1e-30)).log10())
+    }
+
+    /// Rééchantillonne un sinus pur à ratio fixe et mesure amplitude + SNR.
+    fn resample_quality(in_rate: f64, out_rate: f64, corr: f64, f: f64) -> (f64, f64, f64) {
+        let (mut prod, mut p, _tel) = make(in_rate, out_rate, 10.0);
+        let n_in = (in_rate * 0.4) as usize;
+        let mut input = Vec::with_capacity(n_in * 2);
+        let mut mono = Vec::with_capacity(n_in);
+        for i in 0..n_in {
+            let x = (0.5 * (2.0 * std::f64::consts::PI * f * i as f64 / in_rate).sin()) as f32;
+            input.push(x);
+            input.push(x);
+            mono.push(x);
+        }
+        prod.push_slice(&input);
+        let step = in_rate / out_rate * (1.0 + corr);
+        for _ in 0..p.sinc.taps {
+            p.pull_frame();
+        }
+        let mut out = Vec::new();
+        while out.len() < 8192 + 2000 {
+            out.push(p.interpolate().0);
+            p.frac += step;
+            while p.frac >= 1.0 {
+                p.frac -= 1.0;
+                assert!(p.pull_frame());
+            }
+        }
+        let w = 2.0 * std::f64::consts::PI * f / in_rate * step;
+        let (amp, snr) = fit_snr(&out[2000..], w);
+        // Référence : ancienne interpolation cubique (Hermite) sur le même signal.
+        let mut herm = Vec::new();
+        let mut pos = 2.0f64;
+        while herm.len() < 8192 + 2000 {
+            let i = pos as usize;
+            let t = (pos - i as f64) as f32;
+            let (xm1, x0, x1, x2) = (mono[i - 1], mono[i], mono[i + 1], mono[i + 2]);
+            let c1 = 0.5 * (x1 - xm1);
+            let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+            let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+            herm.push(((c3 * t + c2) * t + c1) * t + x0);
+            pos += step;
+        }
+        let (_, snr_h) = fit_snr(&herm[2000..], w);
+        (amp, snr, snr_h)
+    }
+
+    #[test]
+    fn resampler_quality_full_band() {
+        for &(ir, or, corr) in &[
+            (48_000.0, 48_000.0, 1e-4),
+            (48_000.0, 48_000.0, -3e-5),
+            (44_100.0, 48_000.0, 0.0),
+            (48_000.0, 44_100.0, 0.0),
+            (96_000.0, 48_000.0, 0.0),
+        ] {
+            for &f in &[100.0, 1_000.0, 10_000.0, 18_000.0, 20_000.0] {
+                let (amp, snr, snr_h) = resample_quality(ir, or, corr, f);
+                let db = 20.0 * (amp / 0.5).log10();
+                println!("{ir} -> {or} ({corr:+e}) {f:>6} Hz : gain {db:+.4} dB, SNR {snr:.1} dB (ancien cubique : {snr_h:.1} dB)");
+                assert!(db.abs() < 0.02, "gain non plat : {db} dB à {f} Hz");
+                assert!(snr > 85.0, "SNR insuffisant : {snr} dB à {f} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_rejects_aliases() {
+        // 30 kHz en 96 → 48 kHz : doit être supprimé (sinon repliement audible à 18 kHz).
+        let (mut prod, mut p, _tel) = make(96_000.0, 48_000.0, 10.0);
+        let n_in = 38_000;
+        let mut input = Vec::with_capacity(n_in * 2);
+        for i in 0..n_in {
+            let x = (0.5 * (2.0 * std::f64::consts::PI * 30_000.0 * i as f64 / 96_000.0).sin()) as f32;
+            input.push(x);
+            input.push(x);
+        }
+        prod.push_slice(&input);
+        for _ in 0..p.sinc.taps {
+            p.pull_frame();
+        }
+        let mut peak = 0.0f32;
+        for n in 0..12_000 {
+            let v = p.interpolate().0;
+            if n > 1000 {
+                peak = peak.max(v.abs());
+            }
+            p.frac += 2.0;
+            while p.frac >= 1.0 {
+                p.frac -= 1.0;
+                assert!(p.pull_frame());
+            }
+        }
+        let db = 20.0 * (peak as f64 / 0.5).log10();
+        for (i, o) in [(48_000.0, 48_000.0), (44_100.0, 48_000.0), (48_000.0, 44_100.0), (96_000.0, 48_000.0), (96_000.0, 96_000.0)] {
+            let t = SincTable::new(i, o);
+            println!("{i} -> {o} : {} taps, retard {:.2} ms", t.taps, t.delay_frames() as f64 / i * 1000.0);
+        }
+        println!("Repliement 30 kHz (96 -> 48 kHz) : {db:.1} dB");
+        assert!(db < -80.0, "réjection insuffisante : {db} dB");
+    }
+
+    /// Coût CPU du callback de sortie : `cargo test --release cpu_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cpu_cost() {
+        for (ir, or) in [(48_000.0, 48_000.0), (44_100.0, 48_000.0), (96_000.0, 48_000.0)] {
+            let (mut prod, mut p, tel) = make(ir, or, 10.0);
+            let block = 128usize;
+            let mut out = vec![0.0f32; block * 2];
+            let inbuf = vec![0.1f32; 4096 * 2];
+            let seconds = 20.0;
+            let mut t_out = 0.0;
+            let mut t_in = 0.0;
+            let mut busy = Duration::ZERO;
+            while t_out < seconds {
+                while t_in <= t_out {
+                    prod.push_slice(&inbuf[..((block as f64 * ir / or) as usize + 1) * 2]);
+                    t_in += ((block as f64 * ir / or) as usize + 1) as f64 / ir;
+                    tel.last_in_ns.store((t_in * 1e9) as u64, Ordering::Relaxed);
+                }
+                let t0 = Instant::now();
+                p.process_at::<f32>(&mut out, (t_out * 1e9) as u64);
+                busy += t0.elapsed();
+                t_out += block as f64 / or;
+            }
+            println!("{ir} -> {or} : {:.3} % d'un cœur", busy.as_secs_f64() / seconds * 100.0);
+        }
     }
 
     #[test]

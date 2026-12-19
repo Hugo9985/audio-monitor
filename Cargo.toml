@@ -18,6 +18,22 @@ global-hotkey = "=0.11.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+# Windows : moteur WASAPI basse latence (IAudioClient3) + priorité temps réel MMCSS pour cpal.
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "=0.18.2", features = ["realtime"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 # Permet aussi de compiler/tester sous Linux (winit exige un backend fenêtre).
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
